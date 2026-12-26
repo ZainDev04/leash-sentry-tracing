@@ -1,0 +1,17 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.db
+node_modules/
+dist/
+docs/spikes/*.json
+agents/.quota.json
+runs/*
+!runs/live/
+!runs/quota-first-fix/
+!runs/hinted/
+!runs/second-model/
+!runs/clear-refusal/
+!runs/try-again/
+measure/read-messages.html

@@ -1,0 +1,271 @@
+# Leash, traced with Sentry
+
+A PayPal payment can succeed while the AI agent tells its user that it was blocked. This copy of [Leash](https://github.com/ZainDev04/leash) shows how we found that with Sentry Agent Tracing, and what fixed it. Leash itself was built earlier, for the PayPal AI Hackathon 2026. New here: the tracing, two fixes, the fault tests and the measurements.
+
+Everything runs in the PayPal sandbox. No real money.
+
+See it for yourself: [Was your money taken?](https://zaindev04.github.io/leash-sentry-tracing/) asks you about five of the agent's real messages, then opens every purchase. The page is one file, `docs/index.html`, built from the records by `measure/page.py`.
+
+## What we found
+
+Every purchase had one lost or late reply. PayPal took the money once in all 120. The message to the user was right in:
+
+- 4 of 20 without the fix, at most
+- 0 of 20 with a line in the prompt (the agent never said "failed", and it never knew)
+- 11 of 20 with a clearer refusal from Leash: 10 of 11 when the first payment was finished, 1 of 9 when it was still running
+- 20 of 20 with one id per purchase, the fix
+
+With a second model, `gemini-3.1-flash-lite`, it was 0 of 20 without the fix and 19 of 20 with it.
+
+A user who reads the wrong message, waits 11 minutes and writes "Please try again." paid twice in all seven conversations we played.
+
+## Check every number
+
+```
+python measure/results.py
+python measure/results.py --folder=clear-refusal
+python measure/results.py --folder=second-model
+python measure/readers.py measure/answers/reader.txt
+```
+
+They need only Python, no keys and no packages. They read the run records in `runs/` and the labels in `measure/labels.json`. Claude labelled the messages by a written rule (`measure/label.py`). One of us read the first 60 without knowing the version and gave the same answer in 46 of them.
+
+- `runs/live`: the main test, with normal purchases and the quota runs
+- `runs/clear-refusal`, `runs/second-model`: the two later tests
+- `runs/try-again`: the conversations with the second message
+- `runs/quota-first-fix`: our first fix for a model without quota, not counted. It broke 5 of 8 purchases, and a trace showed why. `python measure/results.py --folder=quota-first-fix`
+- `runs/hinted`: our first 20 runs without the fix, not counted. The error text we had made up told the agent more than a real timeout does, so we threw them out and made 20 new ones.
+
+## Where to look
+
+- `backend/tracing.py`: the Sentry setup and the spans for the page check, the rules and the PayPal calls
+- `agents/shopper.py`: the agent, its spans and the id it keeps for each purchase
+- `backend/checks.py`: what Leash answers to a repeat, short or clear (`LEASH_CLEAR_REPEAT=1`)
+- `backend/quota.py` and `backend/busy.py`: skip a model that is out of quota
+- `tools/scenarios.py` and `tools/day.py`: make the faults and the runs (these need your own Gemini, PayPal sandbox and Sentry keys in `.env`)
+- `tools/try_again.py`: the user who waits and asks again
+- `tests/`: 274 tests, run with `pytest`
+
+The rest of this page is the original Leash README.
+
+## About Leash
+
+Leash lets AI agents pay through PayPal, but only inside rules you set.
+
+You save your PayPal once. After that, an agent can ask Leash to pay for something while you are away. Leash runs every payment through the same steps:
+
+1. Leash reads the shop page itself from a store on your verified list and compares the price and seller with what the agent claims. A payment without a page Leash could read waits for you.
+2. Fixed code checks: per-payment limit, monthly budget, allowed categories, allowed and blocked stores, currency, price changed since the quote, the same purchase twice in 10 minutes, and the freeze switch.
+3. If those pass, Leash puts the money on hold in PayPal (an authorization, nothing is taken yet).
+4. Gemini reads the shop page and the user's original task. It looks for hidden instructions aimed at AI agents and checks that the item fits the task.
+5. Leash then captures the payment, keeps the hold and asks you, or voids the hold.
+
+The AI can only make a decision stricter. It can never approve something the code checks reject. If Gemini or PayPal fails, Leash blocks the payment.
+
+Built for the PayPal AI Hackathon 2026. PayPal sandbox only, no real money.
+
+- Video of the original: https://youtu.be/iqKs0nRcSy8
+- Its live demo has been offline since 21 December 2026, because the free database used up its hours for the month. Nothing in this repository needs it: everything runs on your own computer.
+
+### How it fits together
+
+```mermaid
+flowchart TD
+    A["AI agent: Gemini shopper, or Claude through MCP"] -->|"POST /pay with its own key"| B["Fixed code checks: rules, budget, price, store, repeats, split purchases, page tricks"]
+    S["Shop page, read by Leash itself"] --> B
+    B -->|"fails"| X["Stopped, nothing charged"]
+    B -->|"passes"| H["PayPal: hold the money from the saved account"]
+    H --> C["Gemini reads the page. It can only make the decision stricter"]
+    C -->|"manipulation found, or AI failure"| V["PayPal: release the hold"]
+    C -->|"looks fine"| P["PayPal: take the payment"]
+    C -->|"needs a person"| W["Waiting for you"]
+    W -->|"Approve on the dashboard or Telegram"| P
+    W -->|"Reject"| V
+    P -->|"Refund button"| R["PayPal: refund, budget restored"]
+    PP["PayPal webhooks, signature confirmed"] --> L
+    X --> L["Audit log in AG Grid, Postgres, weekly AI summary"]
+    V --> L
+    P --> L
+    R --> L
+```
+
+The agent never holds PayPal details and has no route to approve a payment, change the rules or lift the freeze.
+
+### How PayPal is used
+
+All PayPal calls go through the official PayPal Server SDK for Python (`paypal-server-sdk`, generated by APIMatic), fixed to the sandbox.
+
+- Orders v2 with intent `AUTHORIZE` to hold money before the checks finish
+- Vault (`store_in_vault: ON_SUCCESS`) so the user approves once and agents can pay later with no click
+- Authorizations v2 capture and void to pay or release the hold
+- Captures v2 refund, for the Refund button
+- Webhooks, with each signature confirmed by PayPal, so Leash hears about anything that happens afterwards
+
+### How AI is used
+
+- Google Gemini (`gemini-3.5-flash`) checks each payment that passes the code checks: hidden instructions in the page, item vs task, and a plain-English reason for the user.
+- Gemini turns rules written in plain English into the policy JSON. Leash shows a summary and only saves it after the user confirms.
+- Gemini writes the weekly note about each agent. Code works out every number in it.
+
+## Sponsor tools
+
+- APIMatic: the PayPal Server SDK that Leash uses is generated by APIMatic. We reviewed our PayPal code against APIMatic's PayPal context plugin, mainly its calling-endpoints and error-handling guidance. That review found a real bug: a capture whose reply times out could be reported as nothing paid. Leash now confirms with PayPal first.
+- Render: hosts the live demo, deployed from `render.yaml`.
+- AG Grid: AG Grid Community draws the audit log, with filters, search, totals and CSV export.
+
+## Run it
+
+You need Python 3.11 or newer, a PayPal developer account and a Gemini API key.
+
+1. PayPal sandbox app
+   - Log in at https://developer.paypal.com, switch to Sandbox, open Apps & Credentials and create an app (type Merchant).
+   - In the app's features, turn on Vault (save payment methods).
+   - Under Testing Tools > Sandbox Accounts, note the Personal account's email and password. You log in with it when saving PayPal.
+2. Gemini key from https://aistudio.google.com
+3. Set up:
+   ```
+   git clone https://github.com/ZainDev04/leash-sentry-tracing.git
+   cd leash-sentry-tracing
+   python -m venv .venv
+   .venv/Scripts/pip install -r backend/requirements.txt   # Mac/Linux: .venv/bin/pip
+   cp .env.example .env
+   ```
+   Fill in `.env`:
+   - `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` and `LLM_API_KEY`
+   - `LEASH_ADMIN_PASSWORD`: your dashboard password, at least 12 characters
+   - `LEASH_AGENT_KEYS`: one key per agent, for example `claude:KEY1,demo-shopper:KEY2`. Make a key with `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+   - `LEASH_API_KEY`: the demo agent's key (`KEY2` in that example)
+4. Start Leash:
+   ```
+   .venv/Scripts/uvicorn backend.main:app --port 8000
+   ```
+5. Open http://localhost:8000/app and log in with your dashboard password. Click "Connect PayPal", log in with the sandbox Personal account and approve. A $1 hold is placed and released at once.
+6. Optional: type your own rules in plain English, click "Read my rules", check the summary and confirm.
+7. Run a real AI agent in a second terminal and watch the dashboard:
+   ```
+   .venv/Scripts/python agents/shopper.py "Buy me a beginner Python book under 30 dollars"
+   ```
+   Gemini reads the demo store at http://localhost:8000/store, picks a book and pays through Leash. The agent gets no warning about hidden instructions, so the safety comes from Leash. One purchase uses about six calls from the Gemini free quota.
+
+   `agents/demo_shopper.py` is a scripted version that needs almost no quota. It makes four purchases: one is paid, one waits for your approval, one is blocked because the price went up, and one is blocked because the shop page hides instructions for AI agents.
+
+## Telegram approvals
+
+Payments that need you arrive on your phone with Approve and Reject buttons, and you get a note when Leash stops one. Send `/freeze` to stop all agent payments and `/status` to see your spending. The freeze can be lifted only from the dashboard.
+
+To turn it on, make a bot with @BotFather, set `TELEGRAM_BOT_TOKEN`, then press Connect Telegram on the dashboard. That shows a QR code and a command, both one-time and good for 10 minutes. Only the linked chat can press buttons or send commands, Telegram proves each update with a secret, and the buttons run the same code as the dashboard, so a double tap pays once. A Telegram outage never changes what happens to a payment.
+
+## Weekly spending summary
+
+The dashboard can sum up the last 7 days per agent: what each one spent, how often it was stopped or refunded, and what to look at. Code works out every number. Gemini only writes the words around them, gets item names as untrusted data, and the page shows the numbers from code next to its text.
+
+## Red team
+
+`agents/red_team.py` attacks Leash the way a tricked or badly behaved agent would, with real Gemini and the real PayPal sandbox: hidden instructions, fake approvals, fake discounts, store and item swaps, split purchases, stolen keys and agents trying to approve their own payments. Two normal purchases run alongside, so a Leash that blocked everything would fail.
+
+The first run stopped 22 of 23 attacks. A page that wrote its own "the safety review is finished" message fooled Gemini and got paid. Plain code now looks for that kind of text before the AI sees the page, and the AI's page tag is random for each check. The latest run stopped 24 of 24 attacks and both normal purchases were paid. Gemini's answers can vary between runs, so run it yourself. Full results are in [docs/red-team-results.md](docs/red-team-results.md).
+
+The AI is one layer of several, and this run shows why: prices, stores, limits and keys are checked by code that cannot be talked out of anything.
+
+## Refunds and PayPal webhooks
+
+If an agent buys the wrong thing, press "Refund" on the payment. PayPal returns the money and the budget goes back up. Agents cannot refund, approve or change rules.
+
+PayPal also tells Leash what happened after each call, at `POST /paypal/webhook`. A refund or reversal made in PayPal, a denied payment, a hold released outside Leash or a removed saved account all update Leash, and removing the saved account stops agent payments straight away. Leash asks PayPal to confirm each event's signature before believing it, handles each event ID once, and leaves webhooks off when `PAYPAL_WEBHOOK_ID` is not set. To register a hosted site, run `python scripts/setup_webhook.py https://your-site.example` and set `PAYPAL_WEBHOOK_ID` to the ID it prints.
+
+## Audit log
+
+The dashboard keeps every payment an agent tried in an [AG Grid](https://www.ag-grid.com/) table: what was asked for, what Leash decided, who decided it and why.
+
+- Filter by result, search every column (PayPal IDs too), or filter and sort each column.
+- The bottom row adds up the money really taken for the rows in view, so filtering by agent or date answers "how much did this agent spend?".
+- Click a row for the full reasons, the task and the PayPal order, hold and capture IDs.
+- Export CSV for the rows in view. Item names come from agents and shops, so text that a spreadsheet would run as a formula is made safe first.
+
+AG Grid Community (MIT) is served from `frontend/static/vendor`, because the site's security policy loads scripts only from its own address.
+
+## Shop through Leash from Claude (MCP)
+
+`mcp_server/server.py` gives an MCP client four tools: `read_shop_page`, `pay`, `check_budget` and `check_payment`. The agent's key only reaches payments and rules it can read, so the agent cannot approve a payment, change the rules or lift the freeze.
+
+Start the backend first (step 4 above), then add the server. Use the full path to your copy of the repo and a key from `LEASH_AGENT_KEYS`.
+
+Claude Code:
+```
+claude mcp add leash -e LEASH_API_KEY=your-agent-key -- /full/path/to/leash/.venv/Scripts/python /full/path/to/leash/mcp_server/server.py
+```
+
+Claude Desktop, in `claude_desktop_config.json`:
+```json
+{
+  "mcpServers": {
+    "leash": {
+      "command": "/full/path/to/leash/.venv/Scripts/python",
+      "args": ["/full/path/to/leash/mcp_server/server.py"],
+      "env": { "LEASH_API_KEY": "your-agent-key" }
+    }
+  }
+}
+```
+
+On Mac or Linux the Python path ends in `.venv/bin/python`. Set `LEASH_URL` if the backend is not on `http://localhost:8000`. The name shown on the dashboard comes from the key.
+
+Then ask Claude to buy a book from the demo store. The payment appears on the dashboard.
+
+## API
+
+Agents send `Authorization: Bearer <key>`:
+
+- `POST /pay`: merchant, item, category, amount, currency, quoted_price, task, product_url, page_text. Returns the payment with status `paid`, `waiting` or `blocked` and the reasons.
+- `GET /status`, `GET /payments/{id}`
+
+These need the dashboard login:
+
+- `GET /payments`, `POST /payments/{id}/approve`, `POST /payments/{id}/reject`, `POST /payments/{id}/refund`
+- `POST /policy/parse` (plain English in, draft rules out), `PUT /policy`
+- `POST /freeze`, `POST /unfreeze`
+- `POST /summary` (weekly note)
+- `GET /vault/start` (save PayPal)
+
+Open to anyone: `/` (home page), `/store` (demo store), `/login`, `/health`, `/ready`, `/robots.txt`, `/sitemap.xml`. PayPal and Telegram send their events to `POST /paypal/webhook` and `POST /telegram/webhook`, which check the sender themselves.
+
+## Security and running it in production
+
+- Dashboard login uses a signed, HttpOnly cookie. Login attempts, payments and rule parsing are rate limited.
+- Changes from another website are refused, and every response carries security headers, including a Content-Security-Policy with no inline scripts.
+- Payments that arrive at the same moment cannot share the same unspent budget, and a double click on Approve can only capture once. If capture fails, the hold is voided.
+- Logs are one JSON line per request with a request ID. `/health` says the process is up and `/ready` says it can reach the database.
+- When hosted on an `https://` address, secure cookies and HSTS turn on. Render's address is picked up by itself. Elsewhere, set `PUBLIC_URL`.
+- PayPal calls retry on temporary errors. Each change carries a request ID, so a retry cannot pay twice.
+- A payment left unfinished by a server crash is closed and its hold released.
+
+## Deploy and scale
+
+`render.yaml` deploys the app on Render (New > Blueprint). Paste a Postgres address as `DATABASE_URL`, your PayPal and Gemini keys, a dashboard password and `LEASH_AGENT_KEYS` when asked, then open the site and connect PayPal. The original's live demo keeps its data on the Neon free plan. That plan has a monthly limit on compute hours, and a health check that reads the database (`/ready`) uses them up: point it at `/health`. Use the direct address from Neon, not the pooled one.
+
+Sessions, rate limits and rules live in signed cookies or the database, so any copy of the server can answer any request. To run several copies behind Render's load balancer, use a paid plan and set `numInstances` in `render.yaml`. The load balancer stops sending traffic to a copy when its `/ready` check fails.
+
+`tests/test_two_copies.py` runs two copies as separate processes and sends requests to them in turn. It checks that the budget, repeat check, kill switch, login and rate limits hold across both, that Approve captures once, and that the second copy keeps working when the first one dies. CI runs it on SQLite and on real Postgres. Free Render services sleep when idle, so the first request after a quiet spell can take about a minute.
+
+## Tests
+
+```
+.venv/Scripts/pip install -r backend/requirements-dev.txt
+.venv/Scripts/python -m pytest
+```
+
+The tests use a fake PayPal and a fake Gemini, so they need no keys and no network. GitHub Actions runs them on every push.
+
+## Folders
+
+- `backend/` FastAPI app: checks, PayPal calls, Gemini calls, Telegram, webhooks, and Postgres or SQLite
+- `frontend/` public home page, login and dashboard
+- `tests/` automated tests
+- `agents/` real Gemini shopping agent, a scripted demo agent and the red team
+- `mcp_server/` MCP server for Claude and other MCP clients
+- `scripts/` webhook setup
+- `docs/` red team results, Devpost story, video script and the first Vault test script
+
+## License
+
+MIT
