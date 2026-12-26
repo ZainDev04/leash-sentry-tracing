@@ -6,6 +6,8 @@ Everything runs in the PayPal sandbox. No real money.
 
 See it for yourself: [Was your money taken?](https://zaindev04.github.io/leash-sentry-tracing/) asks you about five of the agent's real messages, then opens every purchase. The page is one file, `docs/index.html`, built from the records by `measure/page.py`.
 
+The whole story, with traces and limits: [PayPal took the money. Our AI agent told the user the payment was blocked.](https://dev.to/zaindev04/paypal-took-the-money-our-ai-agent-told-the-user-the-payment-was-blocked-3k02) on DEV. The film takes two minutes: https://youtu.be/xBpEpXFIAoM
+
 ## What we found
 
 Every purchase had one lost or late reply. PayPal took the money once in all 120. The message to the user was right in:
