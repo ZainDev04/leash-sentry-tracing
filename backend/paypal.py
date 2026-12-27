@@ -52,12 +52,13 @@ def _once():
     return {"paypal_request_id": str(uuid.uuid4()), "prefer": "return=representation"}
 
 
-def _order(payment_source, amount, currency, description):
+def _order(payment_source, amount, currency, description, ref=None):
     return _client().orders.create_order({**_once(), "body": OrderRequest(
         intent=CheckoutPaymentIntent.AUTHORIZE,
         purchase_units=[PurchaseUnitRequest(
             amount=AmountWithBreakdown(currency_code=currency, value=f"{amount:.2f}"),
             description=description[:127],
+            custom_id=ref,
         )],
         payment_source=PaymentSource(paypal=payment_source),
     )}).body
@@ -95,9 +96,10 @@ def finish_vault(order_id):
     return vault.id
 
 
-def hold(vault_id, amount, currency, description):
-    """Order from the saved PayPal. It comes back already authorized, so the money is on hold."""
-    order = _order(PaypalWallet(vault_id=vault_id), amount, currency, description)
+def hold(vault_id, amount, currency, description, ref):
+    """Order from the saved PayPal. It comes back already authorized, so the money is on hold.
+    PayPal repeats ref (as custom_id) in its events, so a hold can be found even if this reply is lost."""
+    order = _order(PaypalWallet(vault_id=vault_id), amount, currency, description, ref)
     if order.status != "COMPLETED":
         order = _authorize(order.id)
     auth = _authorization(order)

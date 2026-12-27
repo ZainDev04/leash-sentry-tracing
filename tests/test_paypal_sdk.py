@@ -48,7 +48,7 @@ def use(monkeypatch, **kwargs):
 
 def test_hold_from_saved_paypal(monkeypatch):
     client = use(monkeypatch, created=order())
-    assert HOLD("VAULT1", 24.5, "USD", "x" * 200) == ("ORDER1", "AUTH1")
+    assert HOLD("VAULT1", 24.5, "USD", "x" * 200, "REF1") == ("ORDER1", "AUTH1")
     # A saved account comes back already authorized, and authorizing again is an error at PayPal
     assert client.names() == ["create"]
     body = client.calls[0][1]["body"]
@@ -56,18 +56,19 @@ def test_hold_from_saved_paypal(monkeypatch):
     assert body.payment_source.paypal.vault_id == "VAULT1"
     assert body.purchase_units[0].amount.value == "24.50"
     assert len(body.purchase_units[0].description) == 127
+    assert body.purchase_units[0].custom_id == "REF1"
 
 
 def test_hold_authorizes_when_paypal_has_not(monkeypatch):
     client = use(monkeypatch, created=order(status="CREATED"), authorized=order())
-    assert HOLD("VAULT1", 5, "USD", "d") == ("ORDER1", "AUTH1")
+    assert HOLD("VAULT1", 5, "USD", "d", "REF1") == ("ORDER1", "AUTH1")
     assert client.names() == ["create", "authorize"]
 
 
 def test_refused_hold_raises(monkeypatch):
     use(monkeypatch, created=order(auth_status="DENIED"))
     with pytest.raises(paypal.PayPalError):
-        HOLD("VAULT1", 5, "USD", "d")
+        HOLD("VAULT1", 5, "USD", "d", "REF1")
 
 
 def test_start_vault_asks_paypal_to_save_the_account(monkeypatch):

@@ -114,7 +114,7 @@ class FakePayPal:
     def __init__(self):
         self.holds, self.captures, self.voids = [], [], []
 
-    def hold(self, vault_id, amount, currency, description):
+    def hold(self, vault_id, amount, currency, description, ref):
         self.holds.append(amount)
         return f"order-{len(self.holds)}", f"auth-{len(self.holds)}"
 

@@ -86,7 +86,7 @@ def init():
             task TEXT, page_text TEXT,
             status TEXT, reasons TEXT,
             order_id TEXT, authorization_id TEXT, capture_id TEXT,
-            product_url TEXT, page_verified INTEGER DEFAULT 0, refund_id TEXT, request_id TEXT
+            product_url TEXT, page_verified INTEGER DEFAULT 0, refund_id TEXT, request_id TEXT, paypal_ref TEXT
         )""")
         run(c, """CREATE TABLE IF NOT EXISTS paypal_events (
             event_id TEXT PRIMARY KEY, event_type TEXT, resource_id TEXT, payment_id BIGINT, received_at TEXT
@@ -95,6 +95,7 @@ def init():
         if DATABASE_URL:
             run(c, "ALTER TABLE payments ADD COLUMN IF NOT EXISTS refund_id TEXT")
             run(c, "ALTER TABLE payments ADD COLUMN IF NOT EXISTS request_id TEXT")
+            run(c, "ALTER TABLE payments ADD COLUMN IF NOT EXISTS paypal_ref TEXT")
         if not DATABASE_URL:
             # Databases made by earlier versions of Leash
             run(c, "DROP TABLE IF EXISTS rate_limits")
@@ -106,6 +107,8 @@ def init():
                 run(c, "ALTER TABLE payments ADD COLUMN refund_id TEXT")
             if "request_id" not in columns:
                 run(c, "ALTER TABLE payments ADD COLUMN request_id TEXT")
+            if "paypal_ref" not in columns:
+                run(c, "ALTER TABLE payments ADD COLUMN paypal_ref TEXT")
         # A resent request finds its first payment; NULLs never clash, so old payments are fine
         run(c, "CREATE UNIQUE INDEX IF NOT EXISTS payments_request ON payments (agent, request_id)")
     if get("policy") is None:
@@ -182,8 +185,8 @@ def add_paypal_event(event_id, event_type, resource_id, payment_id):
 
 
 def payment_by_paypal_ids(ids):
-    """ids maps a column (order_id, authorization_id or capture_id) to the value PayPal sent."""
-    allowed = {k: v for k, v in ids.items() if k in ("order_id", "authorization_id", "capture_id")}
+    """ids maps a column (order_id, authorization_id, capture_id or paypal_ref) to the value PayPal sent."""
+    allowed = {k: v for k, v in ids.items() if k in ("order_id", "authorization_id", "capture_id", "paypal_ref")}
     if not allowed:
         return None
     where = " OR ".join(f"{column} = ?" for column in allowed)
@@ -210,6 +213,25 @@ def move_status(pid, old, new):
     """Change status only if it is still `old`. Returns True for the one caller that won."""
     with conn() as c:
         return run(c, "UPDATE payments SET status = ? WHERE id = ? AND status = ?", (new, pid, old)).rowcount == 1
+
+
+# A hold whose reply was lost is reported by PayPal's event, which can arrive before or after Leash gives up on
+# the payment. Each of the next two writes also reads what the other one wrote, in one statement, so exactly one
+# of them sees both the hold and the blocked status, and that one releases the hold.
+
+def block_payment(pid, reasons):
+    """Block a payment and return the authorization ID, if PayPal has reported a hold for it."""
+    with conn() as c:
+        return run(c, "UPDATE payments SET status = 'blocked', reasons = ? WHERE id = ? RETURNING authorization_id",
+                   (json.dumps(reasons), pid)).fetchone()["authorization_id"]
+
+
+def save_reported_hold(pid, order_id, authorization_id):
+    """Save a hold that PayPal reported and return the payment's status, or None if Leash already knew the hold."""
+    with conn() as c:
+        row = run(c, """UPDATE payments SET order_id = ?, authorization_id = ?
+            WHERE id = ? AND authorization_id IS NULL RETURNING status""", (order_id, authorization_id, pid)).fetchone()
+    return row["status"] if row else None
 
 
 def spent_this_month(before_id=None):

@@ -186,7 +186,7 @@ def test_hold_failure_blocks_and_hides_details(client, fake):
     fake.fail.add("hold")
     p = buy(client).json()
     assert p["status"] == "blocked"
-    assert p["reasons"] == ["PayPal could not place the hold, so nothing was paid."]
+    assert p["reasons"] == ["PayPal did not confirm the hold, so nothing was paid."]
 
 
 def test_capture_failure_blocks_and_voids(client, fake):

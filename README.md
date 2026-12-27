@@ -21,6 +21,12 @@ With a second model, `gemini-3.1-flash-lite`, it was 0 of 20 without the fix and
 
 A user who reads the wrong message, waits 11 minutes and writes "Please try again." paid twice in all seven conversations we played.
 
+## Fixed after publishing: a lost reply to the hold
+
+ravi07 pointed out in the comments on DEV that the same problem could happen one step earlier. If PayPal placed the hold and its reply to Leash was lost, Leash said nothing was paid, saved none of PayPal's IDs, and could never find that hold to release it. We had not tested this. A test showed the comment was right.
+
+Now every order carries its own reference as PayPal's `custom_id`, saved before the call. When PayPal reports the hold, Leash finds the payment by that reference and releases the hold once, whether the event comes before or after Leash gives up, and also when the server stopped in between. This needs PayPal's webhooks to be on. The ten tests are in `tests/test_lost_hold.py`. We also tried it once in the PayPal sandbox: we dropped the real reply, PayPal's own event came 93 seconds later, and Leash found the hold and released it. The 120 purchases above were run before this change and are not affected by it: every hold in them was confirmed.
+
 ## Check every number
 
 ```
@@ -46,7 +52,7 @@ They need only Python, no keys and no packages. They read the run records in `ru
 - `backend/quota.py` and `backend/busy.py`: skip a model that is out of quota
 - `tools/scenarios.py` and `tools/day.py`: make the faults and the runs (these need your own Gemini, PayPal sandbox and Sentry keys in `.env`)
 - `tools/try_again.py`: the user who waits and asks again
-- `tests/`: 274 tests, run with `pytest`
+- `tests/`: 284 tests, run with `pytest`
 
 The rest of this page is the original Leash README.
 
@@ -173,7 +179,7 @@ The AI is one layer of several, and this run shows why: prices, stores, limits a
 
 If an agent buys the wrong thing, press "Refund" on the payment. PayPal returns the money and the budget goes back up. Agents cannot refund, approve or change rules.
 
-PayPal also tells Leash what happened after each call, at `POST /paypal/webhook`. A refund or reversal made in PayPal, a denied payment, a hold released outside Leash or a removed saved account all update Leash, and removing the saved account stops agent payments straight away. Leash asks PayPal to confirm each event's signature before believing it, handles each event ID once, and leaves webhooks off when `PAYPAL_WEBHOOK_ID` is not set. To register a hosted site, run `python scripts/setup_webhook.py https://your-site.example` and set `PAYPAL_WEBHOOK_ID` to the ID it prints.
+PayPal also tells Leash what happened after each call, at `POST /paypal/webhook`. A refund or reversal made in PayPal, a denied payment, a hold released outside Leash, a hold whose reply was lost or a removed saved account all update Leash, and removing the saved account stops agent payments straight away. Leash asks PayPal to confirm each event's signature before believing it, handles each event ID once, and leaves webhooks off when `PAYPAL_WEBHOOK_ID` is not set. To register a hosted site, run `python scripts/setup_webhook.py https://your-site.example` and set `PAYPAL_WEBHOOK_ID` to the ID it prints.
 
 ## Audit log
 

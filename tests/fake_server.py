@@ -5,7 +5,7 @@ import uuid
 from backend import ai, main, paypal
 
 
-def slow_hold(vault_id, amount, currency, description):
+def slow_hold(vault_id, amount, currency, description, ref):
     # Slow enough that parallel payments overlap
     time.sleep(0.2)
     return uuid.uuid4().hex, uuid.uuid4().hex

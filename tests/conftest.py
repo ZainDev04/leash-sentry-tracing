@@ -43,16 +43,22 @@ class FakePayPal:
     def __init__(self):
         self.holds, self.captures, self.voids, self.refunds = [], [], [], []
         self.fail = set()
+        self.refs, self.on_hold = [], None
         self.taken = False
 
     def _step(self, name):
         if name in self.fail:
             raise paypal.PayPalError(name)
 
-    def hold(self, vault_id, amount, currency, description):
+    def hold(self, vault_id, amount, currency, description, ref):
         self._step("hold")
         self.holds.append(amount)
-        return f"order-{len(self.holds)}", f"auth-{len(self.holds)}"
+        self.refs.append(ref)
+        order_id, auth_id = f"order-{len(self.holds)}", f"auth-{len(self.holds)}"
+        if self.on_hold:
+            self.on_hold(order_id, auth_id, ref)
+        self._step("hold reply")
+        return order_id, auth_id
 
     def capture(self, auth_id):
         self._step("capture")

@@ -21,6 +21,8 @@ LABELS = {
 }
 EVENT_TYPES = list(LABELS)
 
+HOLD_RELEASED = "PayPal had placed a hold for this payment, so Leash released it."
+
 
 def _up_link_id(resource, kind):
     """The capture or authorization a PayPal resource belongs to, from its "up" link."""
@@ -44,6 +46,8 @@ def _find_payment(event_type, resource):
         # The event can arrive before Leash has stored the capture ID, so the hold and order IDs count too
         ids = {"capture_id": resource_id, "authorization_id": related.get("authorization_id") or _up_link_id(resource, "authorizations"),
                "order_id": related.get("order_id")}
+    # The reference Leash put on the order, for when PayPal's reply was lost and Leash has none of the IDs above
+    ids["paypal_ref"] = resource.get("custom_id")
     return db.payment_by_paypal_ids({k: v for k, v in ids.items() if v})
 
 
@@ -52,7 +56,7 @@ def _add_reason(pid, text):
     db.update_payment(pid, reasons=json.dumps(p["reasons"] + [text]))
 
 
-def _apply(event_type, resource, payment):
+def _apply(event_type, resource, payment, release):
     """Change Leash's record only where PayPal reports something Leash did not do itself."""
     if event_type == "VAULT.PAYMENT-TOKEN.DELETED":
         if resource.get("id") and resource["id"] == db.get("vault_id"):
@@ -61,6 +65,11 @@ def _apply(event_type, resource, payment):
     if not payment:
         return
     pid = payment["id"]
+    if event_type == "PAYMENT.AUTHORIZATION.CREATED" and resource.get("id"):
+        related = (resource.get("supplementary_data") or {}).get("related_ids") or {}
+        if db.save_reported_hold(pid, related.get("order_id"), resource["id"]) == "blocked":
+            for note in release(pid, resource["id"]) or [HOLD_RELEASED]:
+                _add_reason(pid, note)
     if event_type == "PAYMENT.CAPTURE.COMPLETED":
         if not payment["capture_id"] and resource.get("id"):
             db.update_payment(pid, capture_id=resource["id"])
@@ -79,12 +88,12 @@ def _apply(event_type, resource, payment):
             _add_reason(pid, "The hold was released in PayPal, so this payment can no longer be approved.")
 
 
-def handle(event):
-    """Record one verified event. Returns False if it was seen before."""
+def handle(event, release):
+    """Record one verified event. Returns False if it was seen before. release(pid, auth_id) voids a hold."""
     event_type = event.get("event_type", "")
     resource = event.get("resource") or {}
     payment = _find_payment(event_type, resource) if event_type.startswith("PAYMENT.") else None
     is_new = db.add_paypal_event(event["id"], event_type, resource.get("id"), payment["id"] if payment else None)
     if is_new:
-        _apply(event_type, resource, payment)
+        _apply(event_type, resource, payment, release)
     return is_new

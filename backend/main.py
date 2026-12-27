@@ -295,7 +295,8 @@ def pay(body: PayRequest, request: Request, agent: str = Depends(require_agent))
     # The row goes in first. Each payment then counts every earlier one, so payments
     # sent at the same moment cannot all see the same unspent budget.
     try:
-        pid = db.add_payment({**req, "status": "checking", "reasons": "[]"})
+        ref = uuid.uuid4().hex
+        pid = db.add_payment({**req, "status": "checking", "reasons": "[]", "paypal_ref": ref})
     except Exception:
         # Two copies of one request at the same moment: the unique index lets only one in
         first = req["request_id"] and db.payment_by_request(agent, req["request_id"])
@@ -321,10 +322,10 @@ def pay(body: PayRequest, request: Request, agent: str = Depends(require_agent))
     try:
         with tracing.span("PayPal hold", "paypal.authorize", **{"leash.amount": req["amount"]}):
             order_id, auth_id = paypal.hold(
-                db.get("vault_id"), req["amount"], req["currency"], f"{req['item']} at {req['merchant']}")
+                db.get("vault_id"), req["amount"], req["currency"], f"{req['item']} at {req['merchant']}", ref)
     except Exception:
         log.exception(f"hold failed for payment {pid}")
-        return finish(pid, "blocked", ["PayPal could not place the hold, so nothing was paid."])
+        return stop(pid, "PayPal did not confirm the hold, so nothing was paid.")
     db.update_payment(pid, order_id=order_id, authorization_id=auth_id)
 
     try:
@@ -408,11 +409,24 @@ def release(pid, auth_id):
         return ["PayPal did not confirm the hold was released. If PayPal reports a charge, this payment will update by itself."]
 
 
+def stop(pid, reason):
+    """Block a payment that has no confirmed hold. If PayPal has reported one by now, release it. If PayPal
+    reports one later, the webhook releases it."""
+    auth_id = db.block_payment(pid, [reason])
+    if auth_id:
+        return finish(pid, "blocked", [reason] + (release(pid, auth_id) or [webhooks.HOLD_RELEASED]))
+    return announce(pid, "blocked", [reason])
+
+
 def finish(pid, status, reasons):
+    db.update_payment(pid, status=status, reasons=json.dumps(reasons))
+    return announce(pid, status, reasons)
+
+
+def announce(pid, status, reasons):
     tracing.tag("leash.status", status)
     tracing.attr("leash.status", status)
     tracing.attr("leash.reasons", reasons)
-    db.update_payment(pid, status=status, reasons=json.dumps(reasons))
     p = db.payment(pid)
     telegram.notify(p)
     return p
@@ -422,8 +436,7 @@ def clear_stuck_payments():
     """A server that stopped mid-payment leaves it on "checking". Close it so it stops using up the budget."""
     for p in db.stuck_payments():
         if db.move_status(p["id"], "checking", "processing"):
-            note = release(p["id"], p["authorization_id"]) if p["authorization_id"] else []
-            finish(p["id"], "blocked", ["Leash stopped before finishing this payment, so nothing was paid."] + note)
+            stop(p["id"], "Leash stopped before finishing this payment, so nothing was paid.")
 
 
 @app.get("/payments", dependencies=[Depends(require_user)])
@@ -610,7 +623,7 @@ async def paypal_webhook(request: Request):
         genuine = False
     if not genuine:
         raise HTTPException(400, "Signature not confirmed by PayPal.")
-    await run_in_threadpool(webhooks.handle, event)
+    await run_in_threadpool(webhooks.handle, event, release)
     return {"ok": True}
 
 
