@@ -45,6 +45,7 @@ class FakePayPal:
         self.fail = set()
         self.refs, self.on_hold = [], None
         self.taken = False
+        self.states = {}
 
     def _step(self, name):
         if name in self.fail:
@@ -69,6 +70,10 @@ class FakePayPal:
         self._step("capture_taken")
         return self.taken
 
+    def hold_state(self, auth_id):
+        self._step("hold_state")
+        return self.states.get(auth_id, "CREATED")
+
     def void(self, auth_id):
         self._step("void")
         self.voids.append(auth_id)
@@ -87,6 +92,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(paypal, "void", f.void)
     monkeypatch.setattr(paypal, "refund", f.refund)
     monkeypatch.setattr(paypal, "capture_taken", f.capture_taken)
+    monkeypatch.setattr(paypal, "hold_state", f.hold_state)
     monkeypatch.setattr(ai, "check_payment", lambda req: {
         "verdict": "ok", "hidden_instructions": False, "item_matches_task": True, "reason": "Looks fine."})
     return f

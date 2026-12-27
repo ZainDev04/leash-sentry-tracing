@@ -86,7 +86,8 @@ def init():
             task TEXT, page_text TEXT,
             status TEXT, reasons TEXT,
             order_id TEXT, authorization_id TEXT, capture_id TEXT,
-            product_url TEXT, page_verified INTEGER DEFAULT 0, refund_id TEXT, request_id TEXT, paypal_ref TEXT
+            product_url TEXT, page_verified INTEGER DEFAULT 0, refund_id TEXT, request_id TEXT, paypal_ref TEXT,
+            release_due TEXT
         )""")
         run(c, """CREATE TABLE IF NOT EXISTS paypal_events (
             event_id TEXT PRIMARY KEY, event_type TEXT, resource_id TEXT, payment_id BIGINT, received_at TEXT
@@ -96,6 +97,7 @@ def init():
             run(c, "ALTER TABLE payments ADD COLUMN IF NOT EXISTS refund_id TEXT")
             run(c, "ALTER TABLE payments ADD COLUMN IF NOT EXISTS request_id TEXT")
             run(c, "ALTER TABLE payments ADD COLUMN IF NOT EXISTS paypal_ref TEXT")
+            run(c, "ALTER TABLE payments ADD COLUMN IF NOT EXISTS release_due TEXT")
         if not DATABASE_URL:
             # Databases made by earlier versions of Leash
             run(c, "DROP TABLE IF EXISTS rate_limits")
@@ -109,6 +111,8 @@ def init():
                 run(c, "ALTER TABLE payments ADD COLUMN request_id TEXT")
             if "paypal_ref" not in columns:
                 run(c, "ALTER TABLE payments ADD COLUMN paypal_ref TEXT")
+            if "release_due" not in columns:
+                run(c, "ALTER TABLE payments ADD COLUMN release_due TEXT")
         # A resent request finds its first payment; NULLs never clash, so old payments are fine
         run(c, "CREATE UNIQUE INDEX IF NOT EXISTS payments_request ON payments (agent, request_id)")
     if get("policy") is None:
@@ -176,8 +180,13 @@ def paypal_events():
         return [dict(r) for r in run(c, "SELECT * FROM paypal_events ORDER BY received_at, event_id").fetchall()]
 
 
+def paypal_event_done(event_id):
+    with conn() as c:
+        return run(c, "SELECT 1 FROM paypal_events WHERE event_id = ?", (event_id,)).fetchone() is not None
+
+
 def add_paypal_event(event_id, event_type, resource_id, payment_id):
-    """Returns True the first time this event ID is seen."""
+    """Returns True the first time this event ID is saved."""
     with conn() as c:
         return run(c, """INSERT INTO paypal_events (event_id, event_type, resource_id, payment_id, received_at)
             VALUES (?, ?, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING RETURNING event_id""",
@@ -218,20 +227,41 @@ def move_status(pid, old, new):
 # A hold whose reply was lost is reported by PayPal's event, which can arrive before or after Leash gives up on
 # the payment. Each of the next two writes also reads what the other one wrote, in one statement, so exactly one
 # of them sees both the hold and the blocked status, and that one releases the hold.
+#
+# The same statement sets release_due. It is cleared only when PayPal has released the hold, so a server that
+# stops in between leaves a payment that can be found again.
 
 def block_payment(pid, reasons):
     """Block a payment and return the authorization ID, if PayPal has reported a hold for it."""
     with conn() as c:
-        return run(c, "UPDATE payments SET status = 'blocked', reasons = ? WHERE id = ? RETURNING authorization_id",
-                   (json.dumps(reasons), pid)).fetchone()["authorization_id"]
+        return run(c, """UPDATE payments SET status = 'blocked', reasons = ?,
+            release_due = CASE WHEN authorization_id IS NULL THEN NULL ELSE ? END
+            WHERE id = ? RETURNING authorization_id""", (json.dumps(reasons), _now(), pid)).fetchone()["authorization_id"]
 
 
 def save_reported_hold(pid, order_id, authorization_id):
     """Save a hold that PayPal reported and return the payment's status, or None if Leash already knew the hold."""
     with conn() as c:
-        row = run(c, """UPDATE payments SET order_id = ?, authorization_id = ?
-            WHERE id = ? AND authorization_id IS NULL RETURNING status""", (order_id, authorization_id, pid)).fetchone()
+        row = run(c, """UPDATE payments SET order_id = ?, authorization_id = ?,
+            release_due = CASE WHEN status = 'blocked' THEN ? ELSE NULL END
+            WHERE id = ? AND authorization_id IS NULL RETURNING status""",
+                  (order_id, authorization_id, _now(), pid)).fetchone()
     return row["status"] if row else None
+
+
+def overdue_releases(minutes=5):
+    """Blocked payments whose hold should have been released by now. PayPal drops a hold by itself after 29 days."""
+    with conn() as c:
+        rows = run(c, "SELECT * FROM payments WHERE status = 'blocked' AND release_due < ? AND created_at >= ?",
+                   (_now(minutes), _now(29 * 24 * 60))).fetchall()
+    return [to_dict(r) for r in rows]
+
+
+def claim_release(pid, release_due):
+    """Returns True for the one caller that may try this release now. The next try is minutes later."""
+    with conn() as c:
+        return run(c, "UPDATE payments SET release_due = ? WHERE id = ? AND release_due = ?",
+                   (_now(), pid, release_due)).rowcount == 1
 
 
 def spent_this_month(before_id=None):

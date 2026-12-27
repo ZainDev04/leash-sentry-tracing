@@ -1,7 +1,8 @@
 """PayPal webhooks: what happened to a payment after Leash's own call returned.
 
 Nothing here is trusted until PayPal has confirmed the signature. PayPal can send an event more than
-once, so each event ID is handled one time only.
+once, so an event whose work is done is skipped. Its ID is saved after the work: if the server stops
+halfway, PayPal's next delivery does the work again, and every step is safe to repeat.
 """
 import json
 import re
@@ -22,6 +23,7 @@ LABELS = {
 EVENT_TYPES = list(LABELS)
 
 HOLD_RELEASED = "PayPal had placed a hold for this payment, so Leash released it."
+HOLD_RELEASED_LATER = "The hold PayPal had placed is released now."
 
 
 def _up_link_id(resource, kind):
@@ -51,7 +53,7 @@ def _find_payment(event_type, resource):
     return db.payment_by_paypal_ids({k: v for k, v in ids.items() if v})
 
 
-def _add_reason(pid, text):
+def add_reason(pid, text):
     p = db.payment(pid)
     db.update_payment(pid, reasons=json.dumps(p["reasons"] + [text]))
 
@@ -69,31 +71,31 @@ def _apply(event_type, resource, payment, release):
         related = (resource.get("supplementary_data") or {}).get("related_ids") or {}
         if db.save_reported_hold(pid, related.get("order_id"), resource["id"]) == "blocked":
             for note in release(pid, resource["id"]) or [HOLD_RELEASED]:
-                _add_reason(pid, note)
+                add_reason(pid, note)
     if event_type == "PAYMENT.CAPTURE.COMPLETED":
         if not payment["capture_id"] and resource.get("id"):
             db.update_payment(pid, capture_id=resource["id"])
         # Leash stopped this because PayPal's reply never came, but PayPal did take the money
         if db.move_status(pid, "blocked", "paid"):
-            _add_reason(pid, "PayPal reports this payment was taken after all, so it is shown as paid and can be refunded.")
+            add_reason(pid, "PayPal reports this payment was taken after all, so it is shown as paid and can be refunded.")
     if event_type in ("PAYMENT.CAPTURE.REFUNDED", "PAYMENT.CAPTURE.REVERSED"):
         if db.move_status(pid, "paid", "refunded"):
             db.update_payment(pid, refund_id=resource.get("id"))
-            _add_reason(pid, f"PayPal reports this payment was {LABELS[event_type].lower()}, so it no longer counts against your budget.")
+            add_reason(pid, f"PayPal reports this payment was {LABELS[event_type].lower()}, so it no longer counts against your budget.")
     elif event_type == "PAYMENT.CAPTURE.DENIED":
         if db.move_status(pid, "paid", "blocked"):
-            _add_reason(pid, "PayPal denied this payment after Leash sent it, so no money was taken.")
+            add_reason(pid, "PayPal denied this payment after Leash sent it, so no money was taken.")
     elif event_type == "PAYMENT.AUTHORIZATION.VOIDED":
         if db.move_status(pid, "waiting", "cancelled"):
-            _add_reason(pid, "The hold was released in PayPal, so this payment can no longer be approved.")
+            add_reason(pid, "The hold was released in PayPal, so this payment can no longer be approved.")
 
 
 def handle(event, release):
     """Record one verified event. Returns False if it was seen before. release(pid, auth_id) voids a hold."""
+    if db.paypal_event_done(event["id"]):
+        return False
     event_type = event.get("event_type", "")
     resource = event.get("resource") or {}
     payment = _find_payment(event_type, resource) if event_type.startswith("PAYMENT.") else None
-    is_new = db.add_paypal_event(event["id"], event_type, resource.get("id"), payment["id"] if payment else None)
-    if is_new:
-        _apply(event_type, resource, payment, release)
-    return is_new
+    _apply(event_type, resource, payment, release)
+    return db.add_paypal_event(event["id"], event_type, resource.get("id"), payment["id"] if payment else None)

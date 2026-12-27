@@ -113,10 +113,14 @@ def capture(auth_id):
         {**_once(), "authorization_id": auth_id, "body": CaptureRequest()}).body.id
 
 
+def hold_state(auth_id):
+    """What PayPal says about a hold now: CREATED, CAPTURED, VOIDED and so on."""
+    return _client().payments.get_authorized_payment({"authorization_id": auth_id}).body.status
+
+
 def capture_taken(auth_id):
     """Did this hold end up charged? A timed-out capture looks the same as a refused connection, so ask PayPal."""
-    status = _client().payments.get_authorized_payment({"authorization_id": auth_id}).body.status
-    return status in ("CAPTURED", "PARTIALLY_CAPTURED")
+    return hold_state(auth_id) in ("CAPTURED", "PARTIALLY_CAPTURED")
 
 
 def void(auth_id):

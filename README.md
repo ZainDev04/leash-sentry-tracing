@@ -27,6 +27,8 @@ ravi07 pointed out in the comments on DEV that the same problem could happen one
 
 Now every order carries its own reference as PayPal's `custom_id`, saved before the call. When PayPal reports the hold, Leash finds the payment by that reference and releases the hold once, whether the event comes before or after Leash gives up, and also when the server stopped in between. This needs PayPal's webhooks to be on. The ten tests are in `tests/test_lost_hold.py`. We also tried it once in the PayPal sandbox: we dropped the real reply, PayPal's own event came 93 seconds later, and Leash found the hold and released it. The 120 purchases above were run before this change and are not affected by it: every hold in them was confirmed.
 
+ravi07 then read the fix and found one more gap: a server that stops in the middle of the release. Leash saved the event's ID before doing the work, so PayPal's next delivery was skipped and the hold stayed. An event now counts as done only after its work. A blocked payment also remembers that its hold still has to go, until PayPal has released it. If the server stops there, Leash looks at the hold again after five minutes, when the dashboard is opened or the next PayPal event comes in, asks PayPal what state it is in, and releases it only if it is still open. The same check retries a release that PayPal did not confirm. Ten more tests are in `tests/test_stopped_release.py`. We also tried it once with a real hold in the PayPal sandbox and a server process that was ended in the middle.
+
 ## Check every number
 
 ```
@@ -52,7 +54,7 @@ They need only Python, no keys and no packages. They read the run records in `ru
 - `backend/quota.py` and `backend/busy.py`: skip a model that is out of quota
 - `tools/scenarios.py` and `tools/day.py`: make the faults and the runs (these need your own Gemini, PayPal sandbox and Sentry keys in `.env`)
 - `tools/try_again.py`: the user who waits and asks again
-- `tests/`: 284 tests, run with `pytest`
+- `tests/`: 294 tests, run with `pytest`
 
 The rest of this page is the original Leash README.
 

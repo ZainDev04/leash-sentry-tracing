@@ -403,9 +403,11 @@ def release(pid, auth_id):
     try:
         with tracing.span("PayPal void", "paypal.void"):
             paypal.void(auth_id)
+        db.update_payment(pid, release_due=None)
         return []
     except Exception:
         log.exception(f"void failed for payment {pid}")
+        db.update_payment(pid, release_due=db._now())  # release_overdue_holds tries again
         return ["PayPal did not confirm the hold was released. If PayPal reports a charge, this payment will update by itself."]
 
 
@@ -437,6 +439,25 @@ def clear_stuck_payments():
     for p in db.stuck_payments():
         if db.move_status(p["id"], "checking", "processing"):
             stop(p["id"], "Leash stopped before finishing this payment, so nothing was paid.")
+    release_overdue_holds()
+
+
+def release_overdue_holds():
+    """Finish the releases that a stopped server or a failed call left open."""
+    for p in db.overdue_releases():
+        pid, auth_id = p["id"], p["authorization_id"]
+        if not db.claim_release(pid, p["release_due"]):
+            continue
+        try:
+            state = paypal.hold_state(auth_id)
+        except Exception:
+            log.exception(f"could not read the hold for payment {pid}")
+            continue
+        if state in ("CAPTURED", "PARTIALLY_CAPTURED"):
+            db.update_payment(pid, release_due=None)  # Charged after all: PayPal's event shows it as paid
+        elif state == "VOIDED" or not release(pid, auth_id):
+            db.update_payment(pid, release_due=None)
+            webhooks.add_reason(pid, webhooks.HOLD_RELEASED_LATER)
 
 
 @app.get("/payments", dependencies=[Depends(require_user)])
@@ -624,6 +645,7 @@ async def paypal_webhook(request: Request):
     if not genuine:
         raise HTTPException(400, "Signature not confirmed by PayPal.")
     await run_in_threadpool(webhooks.handle, event, release)
+    await run_in_threadpool(release_overdue_holds)
     return {"ok": True}
 
 
